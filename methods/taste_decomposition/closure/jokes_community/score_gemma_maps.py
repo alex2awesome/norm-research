@@ -33,8 +33,12 @@ except RuntimeError:
 import numpy as np  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
-GEMMA4 = ("/lfs/skampere3/0/shared_hf_cache/models--google--gemma-4-31b-it/"
-          "snapshots/3548789868c5356dbf307c98e6f609007b82b3eb")
+# ROB-1e (2026-09-10): judge snapshot overridable by env for the judge-family sweep;
+# the default is the arm-of-record Gemma-4-31B revision, byte-identical to before.
+GEMMA4 = os.environ.get(
+    "GEMMA4_PATH",
+    "/lfs/skampere3/0/shared_hf_cache/models--google--gemma-4-31b-it/"
+    "snapshots/3548789868c5356dbf307c98e6f609007b82b3eb")
 
 PERSONA = {
     # matched to the A bank's own system prompt
@@ -102,10 +106,18 @@ def scramble(texts, rng):
     return " ".join(words[:220])
 
 
-def build_job(tag):
+def build_job(tag, only_routed=False):
     cell = tag.rsplit("_r", 1)[0]
     persona, noun = PERSONA[cell]
     sel = json.loads((HERE / f"{tag}_species.json").read_text())["selected"]
+    if only_routed:
+        # ROB-1e: score only the criteria the audited routing put on Track A (the
+        # articulated bank); Track-B nuisance channels are not part of the bank.
+        routing = json.loads((HERE / f"{tag}_routing_final.json").read_text())
+        keep = {c["blind_id"] for c in routing["final"] if c.get("final_route") == "A"}
+        n0 = len(sel)
+        sel = [c for c in sel if c["blind_id"] in keep]
+        print(f"[maps] {tag}: --only-routed keeps {len(sel)} A-routed of {n0}", flush=True)
     crits = [{"id": c["blind_id"], "name": c["name"], "instruction": c["instruction"]}
              for c in sel]
     rows = []
@@ -126,20 +138,31 @@ def main():
     # fits leftover headroom. Defaults preserve the r1-r5 behaviour exactly.
     ap.add_argument("--max-num-seqs", type=int, default=256)
     ap.add_argument("--max-num-batched-tokens", type=int, default=None)
+    # ROB-1e (2026-09-10) knobs; defaults preserve the record behaviour exactly.
+    #   --out-dir : where <tag>_scores.npz / _score_report.json are written (inputs --
+    #               species + population -- are always read from the closure dir).
+    #   --chunk   : >0 scores in chunks of that many prompts with per-chunk .npy
+    #               checkpoints under <out-dir>/<tag>_scores_parts (resume, never rescore).
+    ap.add_argument("--out-dir", default=str(HERE))
+    ap.add_argument("--chunk", type=int, default=0)
+    ap.add_argument("--only-routed", action="store_true",
+                    help="score only the A-routed criteria of each round (<tag>_routing_final.json)")
     a = ap.parse_args()
     from vllm import LLM, SamplingParams
 
+    OUT = Path(a.out_dir)
+    OUT.mkdir(parents=True, exist_ok=True)
     jobs = []
     for t in a.jobs.split(","):
         t = t.strip()
         if not (HERE / f"{t}_species.json").exists():
             print(f"[maps] {t}: no species file yet, SKIPPING (rerun later)", flush=True)
             continue
-        if (HERE / f"{t}_scores.npz").exists():
+        if (OUT / f"{t}_scores.npz").exists():
             print(f"[maps] {t}: already scored, skipping", flush=True)
             continue
         try:
-            jobs.append(build_job(t))
+            jobs.append(build_job(t, a.only_routed))
         except Exception as e:  # noqa: BLE001
             print(f"[maps] {t}: build_job failed ({type(e).__name__}: {e}), SKIPPING", flush=True)
     if not jobs:
@@ -151,6 +174,9 @@ def main():
     kw = {}
     if a.max_num_batched_tokens:
         kw["max_num_batched_tokens"] = a.max_num_batched_tokens
+    if os.environ.get("EAGER") == "1":   # ROB-1e: Mistral-7B needs eager mode on vLLM 0.23
+        kw["enforce_eager"] = True
+    print(f"[maps] judge={GEMMA4}", flush=True)
     llm = LLM(model=GEMMA4, dtype="bfloat16", gpu_memory_utilization=a.gpu_mem,
               max_model_len=a.max_model_len, enable_prefix_caching=True,
               trust_remote_code=True,
@@ -159,7 +185,7 @@ def main():
 
     for j in jobs:
         tag, crits, rows = j["tag"], j["crits"], j["rows"]
-        if (HERE / f"{tag}_scores.npz").exists():
+        if (OUT / f"{tag}_scores.npz").exists():
             print(f"[{tag}] already scored, skip", flush=True)
             continue
         SYS = sys_prompt(j["persona"], j["noun"])
@@ -186,13 +212,31 @@ def main():
                                "content": f"{SYS}\n\n{f}\n\n{b}"}])
         print(f"[{tag}] {len(rows)} rows + {len(a_texts)} anchors x {len(crits)} crit "
               f"= {len(convs)} prompts", flush=True)
-        outs = llm.chat(convs, sp)
-        raw = [o.outputs[0].text for o in outs]
-        X = np.array([parse_tok(t) for t in raw], dtype=float).reshape(
-            len(all_texts), len(crits))
+        if a.chunk > 0:
+            parts = OUT / f"{tag}_scores_parts"
+            parts.mkdir(parents=True, exist_ok=True)
+            vals = []
+            for s in range(0, len(convs), a.chunk):
+                f = parts / f"main_{s}.npy"
+                if f.exists():
+                    vals.append(np.load(f))
+                    print(f"[{tag}] {min(s + a.chunk, len(convs))}/{len(convs)} (cached)",
+                          flush=True)
+                    continue
+                outs = llm.chat(convs[s:s + a.chunk], sp)
+                v = np.array([parse_tok(o.outputs[0].text) for o in outs], dtype=float)
+                np.save(f, v)
+                vals.append(v)
+                print(f"[{tag}] {min(s + a.chunk, len(convs))}/{len(convs)}", flush=True)
+            X = np.concatenate(vals).reshape(len(all_texts), len(crits))
+        else:
+            outs = llm.chat(convs, sp)
+            raw = [o.outputs[0].text for o in outs]
+            X = np.array([parse_tok(t) for t in raw], dtype=float).reshape(
+                len(all_texts), len(crits))
         Xpop, Xanc = X[:len(texts)], X[len(texts):]
         np.savez_compressed(
-            HERE / f"{tag}_scores.npz", X=Xpop,
+            OUT / f"{tag}_scores.npz", X=Xpop,
             crit_ids=np.array(cids, dtype=object),
             crit_names=np.array([c["name"] for c in crits], dtype=object),
             i=np.array([int(r["i"]) for r in rows]),
@@ -224,11 +268,18 @@ def main():
             anc[t] = {"mean": float(np.nanmean(v)), "sd": float(np.nanstd(v, ddof=1))}
         pv, nv, sv = (item[tags == "anchor_pos"], item[tags == "anchor_neg"],
                       item[tags == "anchor_scram"])
-        anc["pos_vs_neg_auc"] = float(roc_auc_score(
-            [1] * len(pv) + [0] * len(nv), np.concatenate([pv, nv])))
-        anc["coherent_vs_scrambled_auc"] = float(roc_auc_score(
-            [1] * (len(pv) + len(nv)) + [0] * len(sv), np.concatenate([pv, nv, sv])))
-        anc["pass_scrambled"] = bool(anc["coherent_vs_scrambled_auc"] >= 0.70)
+        try:
+            anc["pos_vs_neg_auc"] = float(roc_auc_score(
+                [1] * len(pv) + [0] * len(nv), np.concatenate([pv, nv])))
+            anc["coherent_vs_scrambled_auc"] = float(roc_auc_score(
+                [1] * (len(pv) + len(nv)) + [0] * len(sv), np.concatenate([pv, nv, sv])))
+            anc["pass_scrambled"] = bool(anc["coherent_vs_scrambled_auc"] >= 0.70)
+        except ValueError as e:
+            # ROB-1e: a weaker judge can leave an anchor row NA on every criterion
+            # (item mean NaN). Scores are already saved above; record, do not crash.
+            anc["error"] = f"{type(e).__name__}: {e}"
+            anc["n_anchor_rows_all_NA"] = int(np.isnan(Xanc).all(axis=1).sum())
+            anc["pass_scrambled"] = None
         rep["anchors"] = anc
         rep["n_collapsed"] = int(sum(v["collapsed"] for v in rep["per_criterion"].values()))
         rep["overall_na_rate"] = float(np.isnan(Xpop).mean())
@@ -246,7 +297,7 @@ def main():
                   f"{rep['n_rows_all_NA']} population rows and "
                   f"{rep['anchor_rows_all_NA']} anchor rows are NA on every criterion",
                   flush=True)
-        (HERE / f"{tag}_score_report.json").write_text(json.dumps(rep, indent=2))
+        (OUT / f"{tag}_score_report.json").write_text(json.dumps(rep, indent=2))
         print(f"[{tag}] ANCHORS " + json.dumps(anc), flush=True)
         print(f"[{tag}] COLLAPSED {rep['n_collapsed']} NA {rep['overall_na_rate']:.3f}",
               flush=True)

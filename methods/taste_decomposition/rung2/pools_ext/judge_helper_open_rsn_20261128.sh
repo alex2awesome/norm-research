@@ -1,0 +1,67 @@
+#!/bin/bash
+# sk3, 2026-11-28: a second card for the judge + dense scoring of lane_open_rsn_teams_20261126.sh (run 20261126T030858, card 4). That lane scores one
+# tag at a time (rb6oss and ag6oss took about 1.5 days) and its day gate counts every alexspan-account process, so other jobs on cards 1
+# and 2 (reserved) stop it from starting new workers between 09:00 and 22:00. This helper takes units from the SAME claim queue
+# (claims_open_rsn/<run>/<tag>__<first task>, made with mkdir, so the lane and the helper never take the same unit) and runs the lane's judge_one
+# commands on its own card. Default tag order: OLMo 3 first (rb6olmo, ag6olmo), then Gemma 4 (ag6g4, rb6g4; the judge's family, read separately).
+# Day gate per the rule of 2026-11-26 (from 09:00 to 22:00 at most 3 cards of mine): a worker starts only if my processes hold at most 2 OTHER
+# cards, cards 1 and 2 (reserved) not counted. Never cards 1 or 2.
+# usage: setsid nohup bash judge_helper_open_rsn_20261128.sh <card> [workers, default 2] [tag ...] >> judge_helper_open_rsn_c<card>.log 2>&1 &
+# Markers: HELPER_START | HELPER_UNIT_OK <tag> [tasks] | HELPER_UNIT_FAILED <tag> [tasks]: <what> | HELPER_DONE
+C=$1; shift; NWK=${1:-2}; [ $# -gt 0 ] && shift
+case "$C" in ""|1|2|*[!0-9]*) echo "usage: judge_helper_open_rsn_20261128.sh <card> [workers] [tag ...]   (never cards 1 or 2)"; exit 2;; esac
+TAGS=${*:-rb6olmo ag6olmo ag6g4 rb6g4}
+export HOME=/lfs/skampere3/0/alexspan HF_HOME=/lfs/skampere3/0/shared_hf_cache HF_MODULES_CACHE=/lfs/skampere3/0/alexspan/.hf_modules XDG_CACHE_HOME=/lfs/skampere3/0/alexspan/.cache
+export VLLM_CACHE_ROOT=$HOME/.cache/vllm TRITON_CACHE_DIR=$HOME/.cache/triton HF_HUB_OFFLINE=1
+export NR_REPO=/lfs/skampere3/0/alexspan/norm-research HF_SHARED=/lfs/skampere3/0/shared_hf_cache
+export CUDA_DEVICE_ORDER=PCI_BUS_ID CUDA_VISIBLE_DEVICES=$C
+PYD=/lfs/skampere3/0/alexspan/envs/ai_usage/bin/python; P=$NR_REPO/methods/taste_decomposition/rung2/pools_ext; cd $P || exit 1
+RUN=20261126T030858; CL=claims_open_rsn/$RUN; ST=open_rsn_state/$RUN
+[ -d $CL ] && [ -d $ST ] || { echo "no claim or state dir for run $RUN"; exit 1; }
+UNITS=("peer_revealed|peer_revealed" "peer_verdict|peer_verdict" "nc_responded|nc_responded nc_outcome nc_agree nc_cosign" "wp_stories|cw_community wp_award"
+       "jokes|jokes_community jokes_removal_v2" "kindle|kindle_scout" "wigleaf|cw_wigleaf_curation" "so|so_accepted_baseonly so_accepted so_votes"
+       "so_bounty|so_bounty_baseonly so_bounty" "mathse|mathse_vote_score" "press_verdict|press_verdict" "aops_curation|aops_curation"
+       "mathse_accepted|mathse_accepted_verdict" "mathse_bounty|mathse_bounty" "code_v3|code_v3" "law_se|law_se" "compet_editorial|compet_editorial"
+       "reedsy|reedsy_contest" "patent_outcome|patent_outcome" "peer_curation|peer_bestpaper peer_curation" "rr_blurb|rr_community"
+       "chandra_humor|chandra_humor_v2" "chandra_cw|chandra_cw_v2" "si|si_v2" "homepage|homepage_curation_storygrouped" "bbc|bbc_mostread"
+       "tweets|journalism_tweets" "hashtagwars_verdict|hashtagwars_verdict")        # = lane_open_rsn_teams_20261126.sh (all 28 prompt sets ran)
+for t in $TAGS; do [ -f $ST/ready_$t ] && [ ! -f $ST/empty_$t ] && [ -s $ST/src_$t ] || { echo "tag $t not ready in $ST"; exit 1; }; done
+led() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) | GPU=$C | job=judge_helper_open_rsn $1 | $2" >> $NR_REPO/gpu_ledger.txt; }
+free_gb() { timeout 25 nvidia-smi --query-gpu=memory.total,memory.used --format=csv,noheader,nounits -i $C 2>/dev/null | awk -F, '{print int(($1-$2)/1024)}'; }
+bus_of() { timeout 25 nvidia-smi --query-gpu=pci.bus_id --format=csv,noheader -i $1 2>/dev/null | tr -d ' '; }
+B=$(bus_of $C); RESERVED=" $(bus_of 1) $(bus_of 2) "
+other_cards() { timeout 25 nvidia-smi --query-compute-apps=pid,gpu_bus_id --format=csv,noheader 2>/dev/null | tr -d ' ' \
+  | while IFS=, read -r pid bus; do [ "$bus" != "$B" ] && ! echo "$RESERVED" | grep -q " $bus " && [ "$(ps -o user= -p "$pid" 2>/dev/null | tr -d ' ')" = alexspan ] && echo "$bus"; done | sort -u | wc -l; }
+daygate() { local h; h=$((10#$(date +%H))); { [ $h -lt 9 ] || [ $h -ge 22 ]; } && return 0; [ "$(other_cards)" -le 2 ]; }
+next_unit() { local TAG u T1; for TAG in $TAGS; do for u in "${UNITS[@]}"; do T1=${u#*|}; T1=${T1%% *}
+  if mkdir "$CL/${TAG}__$T1" 2>/dev/null; then echo "$TAG|${u#*|}"; return 0; fi; done; done; return 1; }
+judge_one() {  # the lane's judge_one, on card $C
+  local TAG=$1 U=$2 T BAD="" SRC; SRC=$(cat $ST/src_$TAG)
+  echo "$(date) judge $TAG [$U] on card $C"
+  bash run_bank_retry.sh $C .45 $TAG $SRC $U >> score_open_rsn_${TAG}.log 2>&1
+  for T in $U; do
+    [ -f bank_scores_${T}__$TAG.npz ] || BAD="$BAD $T(bank)"
+    case $T in *_baseonly) continue;; esac
+    if [ ! -f dense_scores_${T}__$TAG.csv ]; then
+      echo "=== $(date) dense $T $TAG (helper, card $C)" >> score_open_rsn_${TAG}.log
+      HF_HUB_CACHE=$HF_SHARED AOPS_DENSE=runs/aops_same_approach_dense_llama8b/full_subset_1_0/best_model $PYD dense_score_ext.py --task $T --sources $SRC --tag $TAG >> score_open_rsn_${TAG}.log 2>&1
+    fi
+    [ -f dense_scores_${T}__$TAG.csv ] || BAD="$BAD $T(dense)"
+  done
+  [ -z "$BAD" ] && echo "HELPER_UNIT_OK $TAG [$U] $(date)" || echo "HELPER_UNIT_FAILED $TAG [$U]:$BAD $(date)"
+}
+worker() {  # <id>: wait for room (45% of the card + 10 GB free, day gate), claim the next unit, score it; until the queue is empty
+  local id=$1 NEXT F TOT
+  TOT=$(timeout 25 nvidia-smi --query-gpu=memory.total --format=csv,noheader,nounits -i $C | awk '{print int($1/1024)}')
+  while true; do
+    F=$(free_gb)
+    if [ -z "$F" ] || [ "$F" -lt $(( TOT * 45 / 100 + 10 )) ] || ! daygate; then sleep 120; continue; fi
+    NEXT=$(next_unit) || { echo "worker $id: queue empty $(date)"; return 0; }
+    led "W$id ${NEXT%%|*} [${NEXT#*|}]" CLAIM; judge_one "${NEXT%%|*}" "${NEXT#*|}"; led "W$id ${NEXT%%|*} [${NEXT#*|}]" RELEASE
+  done
+}
+echo "HELPER_START $(date) card $C, $NWK workers, tags $TAGS"
+PIDS=""
+for ((w=1; w<=NWK; w++)); do worker $w & PIDS="$PIDS $!"; sleep 240; done
+for p in $PIDS; do wait $p; done
+echo "HELPER_DONE $(date)"

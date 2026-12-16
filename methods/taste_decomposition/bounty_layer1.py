@@ -38,9 +38,13 @@ POPS = {"mathse_bounty": REPO / "datasets/math-se/mathse_bounty/population.csv.g
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--cell", required=True, choices=list(POPS))
+    ap.add_argument("--out-dir", default=None,
+                    help="scored-shard dir (default outputs/va_gemma_banks_<cell>)")
+    ap.add_argument("--tag", default="",
+                    help="suffix for result artifacts (e.g. _qwen14b); default = cell only")
     a = ap.parse_args()
     cell = a.cell
-    out = REPO / f"outputs/va_gemma_banks_{cell}"
+    out = Path(a.out_dir) if a.out_dir else REPO / f"outputs/va_gemma_banks_{cell}"
 
     meta, A, V, groups, shard, ids = SC.load_scaleupC_bank(cell, out=out)
     y = np.array(meta["ys"]["bounty"], dtype=float)
@@ -91,11 +95,11 @@ def main():
               flush=True)
     res["ladder"] = table
 
-    np.savez_compressed(RESULTS / f"{cell}_va_oof.npz",
+    np.savez_compressed(RESULTS / f"{cell}{a.tag}_va_oof.npz",
                         ids=np.array(order, dtype=object), y=y,
                         groups=np.array([str(g) for g in groups], dtype=object),
                         V_nl=preds["V"], A_nl=preds["A"], VA_nl=preds["VA"])
-    (RESULTS / f"{cell}_ledger.json").write_text(json.dumps(res, indent=1, default=float))
+    (RESULTS / f"{cell}{a.tag}_ledger.json").write_text(json.dumps(res, indent=1, default=float))
     print(f"{cell.upper()}_L1_DONE", flush=True)
 
 

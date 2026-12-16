@@ -110,6 +110,7 @@ Usage: python press_verdict_layer1.py   (requires scikit-learn==1.9.0 for the
 from __future__ import annotations
 
 import json
+import os
 import sys
 import time
 import warnings
@@ -131,7 +132,7 @@ REPO = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 RESULTS_DIR = HERE / "results"
 PARQUET = REPO / "datasets" / "press-releases" / "press_release_deconfounded.parquet"
-A_CACHE = RESULTS_DIR / "press_verdict_pr_A_k3_scores_CACHE.npz"
+A_CACHE = Path(os.environ["PRESS_A_CACHE"]) if os.environ.get("PRESS_A_CACHE") else RESULTS_DIR / "press_verdict_pr_A_k3_scores_CACHE.npz"  # 2026-09-29: override for the Gemma-rescored base bank
 OUT_JSON = RESULTS_DIR / "press_verdict_layer1.json"
 
 sys.path.insert(0, str(HERE))

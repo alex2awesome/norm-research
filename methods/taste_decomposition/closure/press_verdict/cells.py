@@ -50,6 +50,7 @@ from __future__ import annotations
 import csv
 import gzip
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -64,7 +65,7 @@ sys.path.insert(0, str(TD))
 sys.path.insert(0, str(CLOSURE))
 
 RESULTS = TD / "results"
-A_CACHE = RESULTS / "press_verdict_pr_A_k3_scores_CACHE.npz"
+A_CACHE = Path(os.environ["PRESS_A_CACHE"]) if os.environ.get("PRESS_A_CACHE") else RESULTS / "press_verdict_pr_A_k3_scores_CACHE.npz"  # 2026-09-29: override for the Gemma-rescored base bank
 PARQUET = REPO / "datasets" / "press-releases" / "press_release_deconfounded.parquet"
 MODELING = REPO / "datasets" / "press-releases" / "press_release_modeling_dataset.csv.gz"
 V_CACHE = HERE / "press_v88.npz"

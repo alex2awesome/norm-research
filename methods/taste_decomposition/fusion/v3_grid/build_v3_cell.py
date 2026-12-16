@@ -360,7 +360,7 @@ def _scaleupC(slug, bank_name, y_key, split_dir, group_column, long_text):
 
 # ---- press_verdict: round-0 (terminal) A cache + V-88 npz ------------------
 def _press_verdict():
-    zA = np.load(TD / "results" / "press_verdict_pr_A_k3_scores_CACHE.npz",
+    zA = np.load(Path(os.environ["PRESS_A_CACHE"]) if os.environ.get("PRESS_A_CACHE") else TD / "results" / "press_verdict_pr_A_k3_scores_CACHE.npz",  # 2026-09-29 override
                  allow_pickle=True)
     zV = np.load(CLOSURE / "press_verdict" / "press_v88.npz", allow_pickle=True)
     a_ids = [str(x) for x in zA["ids"]]

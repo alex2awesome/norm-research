@@ -34,8 +34,12 @@ SCRATCH = Path("/private/tmp/claude-502/-Users-spangher-Projects-stanford-resear
 K_A, K_B = 15, 10
 N_SLICE = 60
 CARD_CHARS = 700
+# 2026-09-22 (round 2+): GLM is dead (z.ai); the fleet is the P=6 / 2-family roster that
+# round 1 actually REALIZED (codex_luna x4 + the two sealed Claude legs), so Good-Turing
+# is comparable across rounds. The claude legs are sealed subagents (prompt-file in,
+# out_<track>_claude_<x>.txt out), never `codex exec`.
 FLEET = [("codex_luna", "a"), ("codex_luna", "b"), ("codex_luna", "c"),
-         ("codex_luna", "d"), ("glm", "a"), ("glm", "b"), ("glm", "c"), ("glm", "d")]
+         ("codex_luna", "d"), ("claude", "opus"), ("claude", "sonnet")]
 
 CELLS = {
     "mathse_bounty": dict(
@@ -157,7 +161,22 @@ def slice_cmd(cell, round_no):
     keep = [i for i, r in enumerate(rids) if r in pos]
     rids = [rids[i] for i in keep]
     dense = dense[keep]
-    va_e = np.array([va[pos[r]] for r in rids])
+    # Round >= 2 slices on the CURRENT bank state (jokes_community stage1_slice
+    # discipline): the previous round's post-round grouped-OOF VA_nl on EVAL rows,
+    # written by unified_readout.py as <cell>_r<R-1>_oof_eval.npz. Round 1 uses the
+    # base-bank OOF (results/<cell>_va_oof.npz).
+    artic_source = str(cfg["oof"])
+    if round_no >= 2:
+        prev = HERE / f"{cell}_r{round_no - 1}_oof_eval.npz"
+        assert prev.exists(), f"round {round_no} needs {prev.name} (run unified_readout for round {round_no - 1} first)"
+        zp = np.load(prev, allow_pickle=True)
+        ppos = {str(r): i for i, r in enumerate(zp["ids"])}
+        vprev = zp["VA_nl"].astype(float)
+        va_e = np.array([vprev[ppos[r]] for r in rids])
+        assert np.isfinite(va_e).all(), "post-round OOF missing on some EVAL rows"
+        artic_source = prev.name
+    else:
+        va_e = np.array([va[pos[r]] for r in rids])
     dp = rankdata(dense) / len(dense)
     ap_ = rankdata(va_e) / len(va_e)
     gap = np.abs(dp - ap_)
@@ -185,6 +204,7 @@ def slice_cmd(cell, round_no):
         "median_abs_gap": float(np.median(gap[chosen])),
         "n_dense_higher": n_d_hi, "n_artic_higher": len(chosen) - n_d_hi,
         "slice_source": "EVAL split only (test reserved for the gain readout)",
+        "articulated_source": artic_source,
         "banned_prior_rounds": len(banned)}, indent=1))
     print(f"[{cell} r{round_no}] slice {len(chosen)} cards, median|gap| "
           f"{float(np.median(gap[chosen])):.3f}, dense-higher {n_d_hi}")
@@ -219,8 +239,8 @@ def build(cell, round_no):
                 "families": sorted({f for f, _ in FLEET}),
                 "n_families": len({f for f, _ in FLEET}), "target_families": 3,
                 "degraded": True,
-                "degradation_reason": "2-family floor at launch; claude legs appended "
-                                      "as sealed CLI sessions if cap allows",
+                "degradation_reason": "GLM dead (z.ai) since the 2026-09-22 rounds; "
+                                      "P=6 / 2 families = the fleet round 1 realized",
                 "k_A": K_A, "k_B": K_B,
                 "slice_sha1": hashlib.sha1(cards_path.read_bytes()).hexdigest(),
                 "proposers": []}

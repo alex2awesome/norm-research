@@ -456,3 +456,23 @@ if __name__ == "__main__":
     print("bank blocks:", d["bank_names"])
     print("bank NaN frac:", round(float(np.isnan(d['bank']).mean()), 4),
           "| nuis NaN frac:", round(float(np.isnan(d['nuis']).mean()), 4))
+
+
+def _generic_t0_cell(cell):
+    """Tier-B cells (2026-09-09, reviewer response): E-frame rows + VA_raw bank
+    straight from fusion/t0_rows/<cell>.npz; no declared nuisance block (the
+    regret readout never uses it). Generic = no cell-specific mining rounds."""
+    ids, y, groups, bank = _bank_from_t0_rows(cell)
+    return dict(
+        cell=cell, ids=ids, y=y, groups=groups,
+        E=np.ones(len(y), dtype=bool), bank=bank,
+        bank_names=[f"VA_raw from t0_rows/{cell}.npz"],
+        nuis=np.zeros((len(y), 0)), nuis_names=[],
+        nuis_strict=np.zeros(0, dtype=bool),
+        n_nuis_gemma=0, n_struct=0, collapse_gate_dropped=[],
+        provenance={"bank": f"fusion/t0_rows/{cell}.npz VA_raw (generic adapter)"},
+    )
+
+
+for _c in ("aops_curation", "cap_crowd", "code_v3", "homepage_curation_storygrouped"):  # homepage added 2026-09-25 (item-gap stage 4)
+    ADAPTERS[_c] = (lambda c=_c: _generic_t0_cell(c))

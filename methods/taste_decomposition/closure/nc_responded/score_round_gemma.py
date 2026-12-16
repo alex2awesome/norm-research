@@ -36,11 +36,22 @@ except RuntimeError:
 
 import numpy as np  # noqa: E402
 
-ROOT = Path("/lfs/skampere3/0/alexspan/norm-research")
+# ROB-1e (2026-09-10): repo root, judge snapshot and output dir overridable by env for
+# the judge-family sweep on sk2; every default is byte-identical to the record run.
+#   NR_REPO         repo root (default: the sk3 checkout)
+#   GEMMA4_PATH     judge snapshot dir (default: arm-of-record Gemma-4-31B revision)
+#   NC_OUT_DIR      where round<r>_scores.npz / _score_report.json go (default: closure dir)
+#   NC_CHUNK        >0 -> chunked scoring with per-chunk .npy checkpoints (resume, never rescore)
+#   NC_ONLY_ROUTED  =1 -> score only the round's A-routed criteria (round<r>_routing_final.json)
+#   ROUND           one round, or a comma list (the model is loaded once for all of them)
+#   NC_MAX_MODEL_LEN / EAGER=1   context length / eager mode (Mistral-7B needs both)
+ROOT = Path(os.environ.get("NR_REPO", "/lfs/skampere3/0/alexspan/norm-research"))
 HERE = ROOT / "methods" / "taste_decomposition" / "closure" / "nc_responded"
-GEMMA4 = (
+OUT = Path(os.environ.get("NC_OUT_DIR", str(HERE)))
+GEMMA4 = os.environ.get(
+    "GEMMA4_PATH",
     "/lfs/skampere3/0/shared_hf_cache/models--google--gemma-4-31b-it/"
-    "snapshots/3548789868c5356dbf307c98e6f609007b82b3eb"
+    "snapshots/3548789868c5356dbf307c98e6f609007b82b3eb",
 )
 
 SYS = (
@@ -78,34 +89,28 @@ def scramble(texts, rng):
     return " ".join(words[:220])
 
 
-def main():
-    from vllm import LLM, SamplingParams
-
-    r = int(os.environ["ROUND"])
+def load_criteria(r):
     blind = json.loads((HERE / f"round{r}_proposals_blinded.json").read_text())
     crits = blind["criteria"]
+    if os.environ.get("NC_ONLY_ROUTED") == "1":
+        routed = json.loads((HERE / f"round{r}_routing_final.json").read_text())
+        keep = {c["id"] for c in routed["A"]}
+        n0 = len(crits)
+        crits = [c for c in crits if c["id"] in keep]
+        print(f"[nc-closure-r{r}] NC_ONLY_ROUTED: {len(crits)} A-routed criteria of {n0}",
+              flush=True)
+    return crits
+
+
+def score_round(r, llm, sp, rows, texts, a_texts, a_tags):
+    crits = load_criteria(r)
     blocks = [
         f"CRITERION: {c['name']}\nINSTRUCTION: {c['instruction']}\n\nAnswer with one token:"
         for c in crits
     ]
     cids = [c["id"] for c in crits]
-
-    rows = []
-    with open(HERE / "nc_responded_population.csv", newline="") as fh:
-        for row in csv.DictReader(fh):
-            rows.append(row)
-    texts = [row["text"] or "" for row in rows]
     print(f"[nc-closure-r{r}] {len(rows)} comments x {len(crits)} criteria = "
           f"{len(rows) * len(crits)} prompts", flush=True)
-
-    rng = random.Random(SEED)
-    pos_pool = [row["text"] for row in rows if row["y"] == "1"]
-    neg_pool = [row["text"] for row in rows if row["y"] == "0"]
-    a_texts, a_tags = [], []
-    for _ in range(K_ANCHOR):
-        p, n = rng.choice(pos_pool), rng.choice(neg_pool)
-        a_texts += [p, n, scramble([p, n], rng)]
-        a_tags += ["anchor_pos", "anchor_neg", "anchor_scram"]
     print(f"[nc-closure-r{r}] anchors {len(a_texts)} rows x {len(crits)} = "
           f"{len(a_texts) * len(crits)} prompts", flush=True)
 
@@ -116,20 +121,33 @@ def main():
         for b in blocks:
             convs.append([{"role": "user", "content": f"{SYS}\n\nPUBLIC COMMENT:\n{f}\n\n{b}"}])
 
-    util = float(os.environ.get("GEMMA_UTIL", "0.85"))
-    print(f"[nc-closure-r{r}] gpu_memory_utilization={util}", flush=True)
-    llm = LLM(model=GEMMA4, dtype="bfloat16", gpu_memory_utilization=util,
-              max_model_len=4096, enable_prefix_caching=True, trust_remote_code=True,
-              max_num_seqs=256)
-    sp = SamplingParams(temperature=0.0, max_tokens=6)
     print(f"[nc-closure-r{r}] scoring {len(convs)} prompts ...", flush=True)
-    outs = llm.chat(convs, sp)
-    raw = [o.outputs[0].text for o in outs]
-    X = np.array([parse_tok(t) for t in raw], dtype=float).reshape(len(all_texts), len(crits))
+    chunk = int(os.environ.get("NC_CHUNK", "0"))
+    if chunk > 0:
+        parts = OUT / f"round{r}_scores_parts"
+        parts.mkdir(parents=True, exist_ok=True)
+        vals = []
+        for s in range(0, len(convs), chunk):
+            f = parts / f"main_{s}.npy"
+            if f.exists():
+                vals.append(np.load(f))
+                print(f"[nc-closure-r{r}] {min(s + chunk, len(convs))}/{len(convs)} (cached)",
+                      flush=True)
+                continue
+            outs = llm.chat(convs[s:s + chunk], sp)
+            v = np.array([parse_tok(o.outputs[0].text) for o in outs], dtype=float)
+            np.save(f, v)
+            vals.append(v)
+            print(f"[nc-closure-r{r}] {min(s + chunk, len(convs))}/{len(convs)}", flush=True)
+        X = np.concatenate(vals).reshape(len(all_texts), len(crits))
+    else:
+        outs = llm.chat(convs, sp)
+        raw = [o.outputs[0].text for o in outs]
+        X = np.array([parse_tok(t) for t in raw], dtype=float).reshape(len(all_texts), len(crits))
 
     Xpop, Xanc = X[: len(texts)], X[len(texts):]
     np.savez_compressed(
-        HERE / f"round{r}_scores.npz",
+        OUT / f"round{r}_scores.npz",
         X=Xpop,
         crit_ids=np.array(cids, dtype=object),
         crit_names=np.array([c["name"] for c in crits], dtype=object),
@@ -165,11 +183,18 @@ def main():
         v = item[tags == t]
         anc[t] = {"mean": float(np.nanmean(v)), "sd": float(np.nanstd(v, ddof=1))}
     pv, nv, sv = item[tags == "anchor_pos"], item[tags == "anchor_neg"], item[tags == "anchor_scram"]
-    anc["pos_vs_neg_auc"] = float(roc_auc_score([1] * len(pv) + [0] * len(nv), np.concatenate([pv, nv])))
-    anc["coherent_vs_scrambled_auc"] = float(
-        roc_auc_score([1] * (len(pv) + len(nv)) + [0] * len(sv), np.concatenate([pv, nv, sv]))
-    )
-    anc["pass_scrambled"] = bool(anc["coherent_vs_scrambled_auc"] >= 0.70)
+    try:
+        anc["pos_vs_neg_auc"] = float(roc_auc_score([1] * len(pv) + [0] * len(nv), np.concatenate([pv, nv])))
+        anc["coherent_vs_scrambled_auc"] = float(
+            roc_auc_score([1] * (len(pv) + len(nv)) + [0] * len(sv), np.concatenate([pv, nv, sv]))
+        )
+        anc["pass_scrambled"] = bool(anc["coherent_vs_scrambled_auc"] >= 0.70)
+    except ValueError as e:
+        # ROB-1e: a weaker judge can leave an anchor row NA on every criterion (item mean
+        # NaN). Scores are already saved above; record the failure instead of crashing.
+        anc["error"] = f"{type(e).__name__}: {e}"
+        anc["n_anchor_rows_all_NA"] = int(np.isnan(Xanc).all(axis=1).sum())
+        anc["pass_scrambled"] = None
     # per-criterion anchor separation (the K>=50 battery the pilot could not afford)
     per_crit_anchor = {}
     for k, cid in enumerate(cids):
@@ -186,10 +211,57 @@ def main():
     rep["anchors"] = anc
     rep["n_collapsed"] = int(sum(v["collapsed"] for v in rep["per_criterion"].values()))
     rep["overall_na_rate"] = float(np.isnan(Xpop).mean())
-    (HERE / f"round{r}_score_report.json").write_text(json.dumps(rep, indent=2))
+    (OUT / f"round{r}_score_report.json").write_text(json.dumps(rep, indent=2))
     print("ANCHORS " + json.dumps({k: v for k, v in anc.items() if k != "per_criterion"}), flush=True)
     print("COLLAPSED " + str(rep["n_collapsed"]) + " NA " + f"{rep['overall_na_rate']:.3f}", flush=True)
     print(f"ROUND{r}_SCORE_DONE", flush=True)
+
+
+def main():
+    from vllm import LLM, SamplingParams
+
+    rounds = [int(x) for x in str(os.environ["ROUND"]).split(",") if x.strip()]
+    OUT.mkdir(parents=True, exist_ok=True)
+    todo = []
+    for r in rounds:
+        if (OUT / f"round{r}_scores.npz").exists():
+            print(f"[nc-closure-r{r}] {OUT / f'round{r}_scores.npz'} exists, skipping", flush=True)
+            print(f"ROUND{r}_SCORE_DONE", flush=True)
+        else:
+            todo.append(r)
+    if not todo:
+        print("ALL_ROUNDS_SCORE_DONE", flush=True)
+        return
+
+    rows = []
+    with open(HERE / "nc_responded_population.csv", newline="") as fh:
+        for row in csv.DictReader(fh):
+            rows.append(row)
+    texts = [row["text"] or "" for row in rows]
+
+    # anchors: same seed as every record round, so the battery rows are the record's
+    rng = random.Random(SEED)
+    pos_pool = [row["text"] for row in rows if row["y"] == "1"]
+    neg_pool = [row["text"] for row in rows if row["y"] == "0"]
+    a_texts, a_tags = [], []
+    for _ in range(K_ANCHOR):
+        p, n = rng.choice(pos_pool), rng.choice(neg_pool)
+        a_texts += [p, n, scramble([p, n], rng)]
+        a_tags += ["anchor_pos", "anchor_neg", "anchor_scram"]
+
+    util = float(os.environ.get("GEMMA_UTIL", "0.85"))
+    print(f"[nc-closure] rounds={todo} gpu_memory_utilization={util} judge={GEMMA4}", flush=True)
+    kw = {}
+    if os.environ.get("EAGER") == "1":
+        kw["enforce_eager"] = True
+    llm = LLM(model=GEMMA4, dtype="bfloat16", gpu_memory_utilization=util,
+              max_model_len=int(os.environ.get("NC_MAX_MODEL_LEN", "4096")),
+              enable_prefix_caching=True, trust_remote_code=True,
+              max_num_seqs=256, **kw)
+    sp = SamplingParams(temperature=0.0, max_tokens=6)
+    for r in todo:
+        score_round(r, llm, sp, rows, texts, a_texts, a_tags)
+    print("ALL_ROUNDS_SCORE_DONE", flush=True)
 
 
 if __name__ == "__main__":

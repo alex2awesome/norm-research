@@ -63,6 +63,7 @@ CPU only.  No GPU.  Usage:
 from __future__ import annotations
 
 import argparse
+import os
 import json
 import sys
 import time
@@ -486,7 +487,14 @@ def do_press_verdict():
             "VA_nl_mean": float(np.mean(seed_aucs)),
             "n_features_VA": int(VA_pub.shape[1]),
             "n_features_VA_prescreen": int(VA_raw_full.shape[1])}
-    gate = make_gate(summ, 0.671245932677923, 0.701068154615308,
+    # 2026-09-29: when PRESS_A_CACHE points at the Gemma-rescored base bank, the published pipeline to reproduce is the
+    # refit press_verdict_layer1.json (the hard-coded pair is the Llama-70B-scored bank's)
+    if os.environ.get('PRESS_A_CACHE'):
+        _l1 = json.loads((RESULTS / 'press_verdict_layer1.json').read_text())['ledger']
+        _plin, _pnl = float(_l1['VA_lin']), float(_l1['VA_nl_mean'])
+    else:
+        _plin, _pnl = 0.671245932677923, 0.701068154615308
+    gate = make_gate(summ, _plin, _pnl,
                      "results/press_verdict_layer1.json ['ledger'] "
                      "(VA_lin / VA_nl_mean; produced under sklearn 1.9.0)")
     gate["gate_pipeline"] = ("press_verdict_layer1.py's OWN linear_oof "
